@@ -106,8 +106,10 @@ ring-buffer design, WASAPI details, and the DSP pipeline description.
 
 ## Notes & limitations
 
-- **Format:** capture is limited to 48 kHz float32 stereo (the Windows shared
-  mix format). Multi-channel or other rates are not currently resampled.
+- **Format:** follows the default device's mix rate and channel count — the
+  loopback is downmixed to stereo for processing, then upmixed back to the
+  device (front L/R) on output. No resampling is needed since the DSP runs at
+  the device's native rate.
 - **Self-footstep suppression** is a time-domain Mid/Side duck; a dead-ahead or
   dead-behind enemy is also center-panned and may be partially ducked (see the
   tuning guide for a proposed spectral-gating extension).

@@ -24,8 +24,9 @@ public:
     // Blocks until render buffer space is available or the timeout elapses.
     bool WaitForBuffer(DWORD timeoutMs);
 
-    // Writes up to `frames` interleaved float32 frames into the render buffer.
-    // Returns the number of frames actually written (may be fewer than asked).
+    // Writes up to `frames` interleaved float32 STEREO frames into the render
+    // buffer, upmixing to the device channel count internally. Returns the
+    // number of frames actually written (may be fewer than asked).
     UINT32 Write(const float* src, UINT32 frames);
 
 private:

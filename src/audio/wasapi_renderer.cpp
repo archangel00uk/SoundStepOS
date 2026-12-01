@@ -5,26 +5,16 @@
 #include <ksmedia.h>
 #include <mmreg.h>
 
+#include <cstdio>
 #include <cstring>
-
-#include "../config.h"
 
 namespace sso::audio {
 
 namespace {
 
-void BuildFloat32StereoFormat(WAVEFORMATEXTENSIBLE& wfx, uint32_t sampleRate) {
-    std::memset(&wfx, 0, sizeof(wfx));
-    wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    wfx.Format.nChannels = 2;
-    wfx.Format.nSamplesPerSec = sampleRate;
-    wfx.Format.wBitsPerSample = 32;
-    wfx.Format.nBlockAlign = 2 * 4;                         // channels * bytes/sample
-    wfx.Format.nAvgBytesPerSec = sampleRate * 2 * 4;
-    wfx.Format.cbSize = 22;
-    wfx.Samples.wValidBitsPerSample = 32;
-    wfx.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-    wfx.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+void LogHr(const char* stage, HRESULT hr) {
+    std::fprintf(stderr, "[render] %s failed: 0x%08lX\n", stage,
+                 static_cast<unsigned long>(hr));
 }
 
 } // namespace
@@ -36,10 +26,14 @@ WasapiRenderer::~WasapiRenderer() {
 bool WasapiRenderer::Start(uint32_t sampleRate) {
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                   IID_PPV_ARGS(&enumerator_));
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        LogHr("CoCreateInstance", hr);
+        return false;
+    }
 
     hr = enumerator_->GetDefaultAudioEndpoint(eRender, eMultimedia, &device_);
     if (FAILED(hr)) {
+        LogHr("GetDefaultAudioEndpoint", hr);
         Stop();
         return false;
     }
@@ -47,13 +41,28 @@ bool WasapiRenderer::Start(uint32_t sampleRate) {
     hr = device_->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                            reinterpret_cast<void**>(&client_));
     if (FAILED(hr)) {
+        LogHr("Activate", hr);
         Stop();
         return false;
     }
 
-    WAVEFORMATEXTENSIBLE wfx;
-    BuildFloat32StereoFormat(wfx, sampleRate);
-    const WAVEFORMATEX* fmt = reinterpret_cast<const WAVEFORMATEX*>(&wfx);
+    // Use the device's own mix format so the render stream always matches the
+    // device (stereo, 5.1, 7.1, etc.). Our DSP output is stereo and is upmixed
+    // to the device channel count in Write().
+    WAVEFORMATEX* mix = nullptr;
+    hr = client_->GetMixFormat(&mix);
+    if (FAILED(hr) || !mix) {
+        LogHr("GetMixFormat", hr);
+        Stop();
+        return false;
+    }
+
+    channels_ = mix->nChannels;
+    if (mix->nSamplesPerSec != sampleRate) {
+        std::fprintf(stderr, "[render] device rate %u != capture rate %u\n",
+                     mix->nSamplesPerSec, sampleRate);
+    }
+    std::fprintf(stderr, "[render] mix format: %u Hz, %u ch\n", mix->nSamplesPerSec, channels_);
 
     // Prefer low-latency shared streaming (IAudioClient3) with the engine's
     // minimum period; fall back to classic event-driven Initialize.
@@ -62,11 +71,12 @@ bool WasapiRenderer::Start(uint32_t sampleRate) {
     if (SUCCEEDED(client_->QueryInterface(__uuidof(IAudioClient3),
                                           reinterpret_cast<void**>(&client3)))) {
         UINT32 defaultFrames = 0, minFrames = 0, baseFrames = 0, maxFrames = 0;
-        if (SUCCEEDED(client3->GetSharedModeEnginePeriod(fmt, &defaultFrames, &minFrames,
+        if (SUCCEEDED(client3->GetSharedModeEnginePeriod(mix, &defaultFrames, &minFrames,
                                                          &baseFrames, &maxFrames))) {
             hr = client3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                                      minFrames, fmt, nullptr);
+                                                      minFrames, mix, nullptr);
             initialized = SUCCEEDED(hr);
+            if (FAILED(hr)) LogHr("InitializeSharedAudioStream", hr);
         }
         client3->Release();
     }
@@ -75,22 +85,27 @@ bool WasapiRenderer::Start(uint32_t sampleRate) {
         const REFERENCE_TIME bufferDuration = 200000; // 20 ms fallback
         hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                  AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                 bufferDuration, 0, fmt, nullptr);
+                                 bufferDuration, 0, mix, nullptr);
         if (FAILED(hr)) {
+            LogHr("Initialize", hr);
+            CoTaskMemFree(mix);
             Stop();
             return false;
         }
     }
+    CoTaskMemFree(mix);
 
     hr = client_->GetService(__uuidof(IAudioRenderClient),
                              reinterpret_cast<void**>(&render_));
     if (FAILED(hr)) {
+        LogHr("GetService", hr);
         Stop();
         return false;
     }
 
     hr = client_->GetBufferSize(&bufferFrames_);
     if (FAILED(hr)) {
+        LogHr("GetBufferSize", hr);
         Stop();
         return false;
     }
@@ -103,12 +118,14 @@ bool WasapiRenderer::Start(uint32_t sampleRate) {
 
     hr = client_->SetEventHandle(event_);
     if (FAILED(hr)) {
+        LogHr("SetEventHandle", hr);
         Stop();
         return false;
     }
 
     hr = client_->Start();
     if (FAILED(hr)) {
+        LogHr("Start", hr);
         Stop();
         return false;
     }
@@ -167,7 +184,21 @@ UINT32 WasapiRenderer::Write(const float* src, UINT32 frames) {
     float* dst = nullptr;
     if (FAILED(render_->GetBuffer(n, reinterpret_cast<BYTE**>(&dst))) || !dst) return 0;
 
-    std::memcpy(dst, src, n * channels_ * sizeof(float));
+    if (channels_ == 2) {
+        std::memcpy(dst, src, n * 2 * sizeof(float));
+    } else {
+        // Upmix stereo -> device channels: front-left / front-right carry the
+        // signal, remaining channels (center/LFE/surround) stay silent.
+        for (UINT32 i = 0; i < n; ++i) {
+            const float l = src[i * 2];
+            const float r = src[i * 2 + 1];
+            float* d = dst + i * channels_;
+            for (UINT32 c = 0; c < channels_; ++c) d[c] = 0.0f;
+            if (channels_ >= 1) d[0] = l;
+            if (channels_ >= 2) d[1] = r;
+        }
+    }
+
     render_->ReleaseBuffer(n, 0);
     return n;
 }
