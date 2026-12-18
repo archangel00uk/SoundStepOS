@@ -12,6 +12,16 @@ struct Biquad {
 
     void reset() { z1 = z2 = 0.0f; }
 
+    // Update filter coefficients in place without resetting delay state (z1/z2),
+    // preventing clicks/zipper noise during live parameter tweaks.
+    void setCoefficients(const Biquad& c) {
+        b0 = c.b0;
+        b1 = c.b1;
+        b2 = c.b2;
+        a1 = c.a1;
+        a2 = c.a2;
+    }
+
     float process(float x) {
         const float y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;

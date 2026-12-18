@@ -21,8 +21,9 @@ public:
     // Number of frames currently queued (unplayed) in the render buffer.
     UINT32 GetPadding();
 
-    // Blocks until render buffer space is available or the timeout elapses.
-    bool WaitForBuffer(DWORD timeoutMs);
+    // Blocks until render buffer space is available, stopEvent signals, or timeout elapses.
+    // Returns true only when render buffer space is ready (false on stop or timeout).
+    bool WaitForBuffer(DWORD timeoutMs, HANDLE stopEvent = nullptr);
 
     // Writes up to `frames` interleaved float32 STEREO frames into the render
     // buffer, upmixing to the device channel count internally. Returns the

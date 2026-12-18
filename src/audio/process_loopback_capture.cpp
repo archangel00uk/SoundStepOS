@@ -259,9 +259,13 @@ void ProcessLoopbackCapture::Stop() {
     bufferFrames_ = 0;
 }
 
-bool ProcessLoopbackCapture::WaitForData(DWORD timeoutMs) {
+bool ProcessLoopbackCapture::WaitForData(DWORD timeoutMs, HANDLE stopEvent) {
     if (!event_) return false;
-    return WaitForSingleObject(event_, timeoutMs) == WAIT_OBJECT_0;
+    if (!stopEvent) {
+        return WaitForSingleObject(event_, timeoutMs) == WAIT_OBJECT_0;
+    }
+    HANDLE handles[2] = { event_, stopEvent };
+    return WaitForMultipleObjects(2, handles, FALSE, timeoutMs) == WAIT_OBJECT_0;
 }
 
 UINT32 ProcessLoopbackCapture::ReadAvailable(float* dst, UINT32 maxFrames) {

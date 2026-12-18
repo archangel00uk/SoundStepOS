@@ -61,10 +61,11 @@ struct SelfFootstepSuppressor {
             slowS += slowC * (as - slowS);
 
             const bool transient = (fastM > slowM * sensLin) && (am > 1e-4f);
-            const bool center = (slowS * monoRatioThresh) < slowM;
+            const bool center = (slowM > 1e-4f) && ((slowS * monoRatioThresh) < slowM);
 
             const float target = (transient && center) ? duckLin : 1.0f;
-            g += releaseC * (target - g);
+            const float c = (target < g) ? fastC : releaseC;
+            g += c * (target - g);
 
             const float mOut = m * g;
             io[2 * i] = mOut + s;

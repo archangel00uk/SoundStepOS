@@ -52,6 +52,23 @@ public:
         return true;
     }
 
+    // Pops up to maxN available elements into dst and returns the count popped.
+    std::size_t popAvailable(T* dst, std::size_t maxN) {
+        const std::size_t r = read_.load(std::memory_order_relaxed);
+        const std::size_t w = write_.load(std::memory_order_acquire);
+        const std::size_t avail = w - r;
+        const std::size_t n = (maxN < avail) ? maxN : avail;
+        for (std::size_t i = 0; i < n; ++i) dst[i] = buf_[(r + i) & mask_];
+        read_.store(r + n, std::memory_order_release);
+        return n;
+    }
+
+    // Resets indices. Only safe when producer and consumer threads are stopped.
+    void clear() {
+        write_.store(0, std::memory_order_relaxed);
+        read_.store(0, std::memory_order_relaxed);
+    }
+
 private:
     std::size_t mask_;
     std::vector<T> buf_;

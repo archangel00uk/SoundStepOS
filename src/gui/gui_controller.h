@@ -8,7 +8,12 @@
 #include "../config.h"
 #include "presets.h"
 
-namespace Gdiplus { class Graphics; }
+#include <memory>
+
+namespace Gdiplus {
+class Font;
+class Graphics;
+}
 
 namespace sso::gui {
 
@@ -22,11 +27,16 @@ struct AppContext {
 // a live output level meter, and a system-tray icon.
 class GuiController {
 public:
+    GuiController();
+    ~GuiController();
+
     bool Init(HINSTANCE instance, AppContext* ctx);
     void Run();
     void Shutdown();
 
 private:
+    struct CachedFonts;
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -39,6 +49,9 @@ private:
     void ApplyPreset(presets::Preset p);
     void PublishConfig();
     void ToggleBypass();
+    void LoadSettings();
+    void SaveSettings();
+    void UpdateTrayTooltip();
     void ShowTrayMenu();
     void AddTrayIcon();
     void RemoveTrayIcon();
@@ -51,6 +64,7 @@ private:
     Config config_{};
 
     ULONG_PTR gdiplusToken_ = 0;
+    std::unique_ptr<CachedFonts> fonts_;
     int dragKnob_ = -1;      // knob id being dragged, or -1
     int dragStartPos_ = 0;
     int dragStartY_ = 0;

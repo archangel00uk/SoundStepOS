@@ -1,8 +1,8 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstddef>
-#include <mutex>
-#include <vector>
+#include <cstdint>
 
 #include "../config.h"
 #include "biquad.h"
@@ -23,14 +23,21 @@ struct PipelineControl {
     std::atomic<bool> enableUpComp{true};
     std::atomic<bool> enableTransient{true};
     std::atomic<bool> enableSelfSuppress{true};
+    std::atomic<bool> enableDownComp{true};
     std::atomic<bool> enableLimiter{true};
 };
 
-// Per-channel linear filter bank (high-pass + parametric EQ). Both channels
-// are built from identical coefficients, so any phase shift they introduce is
-// equal on L and R => inter-channel phase / ITD / HRTF cues are preserved.
+// Fixed-size per-channel linear filter bank: 2 cascaded 2nd-order Butterworth
+// high-pass sections (4th order / 24 dB/oct) + 3 peaking EQ bands. Both
+// channels share identical coefficients so inter-channel phase / ITD / HRTF
+// cues are preserved.
 struct ChannelFilterBank {
-    std::vector<Biquad> stages;
+    static constexpr std::size_t kStageCount = 5;
+    std::array<Biquad, kStageCount> stages{};
+
+    void reset() {
+        for (auto& b : stages) b.reset();
+    }
 
     float process(float x) {
         for (auto& b : stages) x = b.process(x);
@@ -46,34 +53,37 @@ struct ChannelFilterBank {
 //   2. Upward compressor  (lift distant footsteps)
 //   3. Transient shaper   (add attack punch)
 //   4. Self-footstep suppressor (duck center-panned transients)
-//   5. Brickwall limiter  (gunshot ceiling, final stage)
+//   5. Downward compressor (tame loud gunshots)
+//   6. Brickwall limiter  (gunshot ceiling, final stage)
 //
 class PubgPipeline {
 public:
     void setControl(PipelineControl* ctl) { control_ = ctl; }
 
-    // Builds filters + configures all modules from a Config. Safe to call from
-    // the DSP thread (on the reconfigure path) or before threads start.
+    // Full initialization (resets filter state). Call before threads start.
     void configure(const Config& cfg, float sampleRate) {
+        left_.reset();
+        right_.reset();
+        updateCoefficients(cfg, sampleRate);
+    }
+
+    // Updates filter coefficients and dynamics parameters in place without
+    // allocating or clearing filter/limiter state. Safe on the real-time thread.
+    void updateCoefficients(const Config& cfg, float sampleRate) {
         const float fs = sampleRate;
         sampleRate_ = sampleRate;
 
-        left_.stages.clear();
-        right_.stages.clear();
-
-        // Steep high-pass: two cascaded 2nd-order Butterworth sections
-        // => 4th order (24 dB/octave) below the cutoff.
         const Biquad hp = Biquad::highPass(fs, cfg.hpFreqHz, 0.70710678f);
-        left_.stages.push_back(hp);
-        left_.stages.push_back(hp);
-        right_.stages.push_back(hp);
-        right_.stages.push_back(hp);
+        left_.stages[0].setCoefficients(hp);
+        left_.stages[1].setCoefficients(hp);
+        right_.stages[0].setCoefficients(hp);
+        right_.stages[1].setCoefficients(hp);
 
-        // Footstep emphasis peaking bands.
-        for (const auto& band : cfg.eqBands) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& band = cfg.eqBands[i];
             const Biquad pk = Biquad::peaking(fs, band.freqHz, band.gainDb, band.q);
-            left_.stages.push_back(pk);
-            right_.stages.push_back(pk);
+            left_.stages[2 + i].setCoefficients(pk);
+            right_.stages[2 + i].setCoefficients(pk);
         }
 
         up_.configure(fs, cfg.upCompAttackMs, cfg.upCompReleaseMs,
@@ -92,35 +102,38 @@ public:
         upEnabled_ = cfg.upCompEnabled;
         transEnabled_ = cfg.transEnabled;
         selfEnabled_ = cfg.selfSuppressEnabled;
+        downEnabled_ = true;
         limiterEnabled_ = true;
     }
 
-    // Publish a new Config from any thread. The DSP thread picks it up at the
-    // start of the next block and reconfigures (glitch-free enough for UI use).
+    // Publish a new Config from the UI thread using a wait-free seqlock so the
+    // real-time DSP thread never takes a mutex or allocates.
     void publish(const Config& cfg) {
-        {
-            std::lock_guard<std::mutex> lk(mutex_);
-            pending_ = cfg;
-        }
-        pendingDirty_.store(true, std::memory_order_release);
+        const uint32_t s = pendingSeq_.load(std::memory_order_relaxed);
+        pendingSeq_.store(s + 1, std::memory_order_release); // odd = write in progress
+        pending_ = cfg;
+        pendingSeq_.store(s + 2, std::memory_order_release); // even = stable
     }
 
     void process(float* io, std::size_t frames) {
         if (control_ && control_->bypass.load(std::memory_order_relaxed)) return;
 
-        if (pendingDirty_.exchange(false, std::memory_order_acq_rel)) {
-            Config cfg;
-            {
-                std::lock_guard<std::mutex> lk(mutex_);
-                cfg = pending_;
+        const uint32_t seq1 = pendingSeq_.load(std::memory_order_acquire);
+        if (seq1 != appliedSeq_ && (seq1 & 1u) == 0u) {
+            const Config cfg = pending_;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t seq2 = pendingSeq_.load(std::memory_order_relaxed);
+            if (seq1 == seq2) {
+                appliedSeq_ = seq1;
+                updateCoefficients(cfg, sampleRate_);
             }
-            configure(cfg, sampleRate_);
         }
 
         const bool eq = eqEnabled_ && (!control_ || control_->enableEq.load(std::memory_order_relaxed));
         const bool up = upEnabled_ && (!control_ || control_->enableUpComp.load(std::memory_order_relaxed));
         const bool tr = transEnabled_ && (!control_ || control_->enableTransient.load(std::memory_order_relaxed));
         const bool sf = selfEnabled_ && (!control_ || control_->enableSelfSuppress.load(std::memory_order_relaxed));
+        const bool dn = downEnabled_ && (!control_ || control_->enableDownComp.load(std::memory_order_relaxed));
         const bool lm = limiterEnabled_ && (!control_ || control_->enableLimiter.load(std::memory_order_relaxed));
 
         if (eq) {
@@ -132,22 +145,24 @@ public:
         if (up) up_.process(io, frames);
         if (tr) trans_.process(io, frames);
         if (sf) self_.process(io, frames);
-        down_.process(io, frames);   // gunshot reduce (loud signals only)
+        if (dn) down_.process(io, frames);   // gunshot reduce (loud signals only)
         if (lm) limiter_.process(io, frames);
     }
 
 private:
     PipelineControl* control_ = nullptr;
 
-    std::mutex mutex_;
+    // Seqlock-protected single-writer (UI) -> single-reader (DSP) config slot.
+    std::atomic<uint32_t> pendingSeq_{0};
+    uint32_t appliedSeq_ = 0;
     Config pending_{};
-    std::atomic<bool> pendingDirty_{false};
     float sampleRate_ = 48000.0f;
 
     bool eqEnabled_ = true;
     bool upEnabled_ = true;
     bool transEnabled_ = true;
     bool selfEnabled_ = true;
+    bool downEnabled_ = true;
     bool limiterEnabled_ = true;
 
     ChannelFilterBank left_;

@@ -25,8 +25,9 @@ public:
     uint32_t sampleRate() const { return sampleRate_; }
     uint32_t channels() const { return 2; }   // always outputs stereo
 
-    // Blocks until the capture event signals or the timeout elapses.
-    bool WaitForData(DWORD timeoutMs);
+    // Blocks until the capture event signals, stopEvent signals, or timeout elapses.
+    // Returns true only when capture data is ready (false on stop or timeout).
+    bool WaitForData(DWORD timeoutMs, HANDLE stopEvent = nullptr);
 
     // Drains all pending capture packets into `dst` (interleaved stereo float32),
     // writing at most `maxFrames` frames. Returns frames written.

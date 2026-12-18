@@ -16,7 +16,7 @@ struct TransientShaper {
     float fastC = 0.0f;   // fast envelope (attack)
     float slowC = 0.0f;   // slow envelope (release/body)
     float amountDb = 2.5f;
-    float senseLin = 1.41f; // transient sensitivity in linear terms
+    float senseDb = 3.0f; // fast-minus-slow dB rise for full boost
 
     float fastEnv = 0.0f;
     float slowEnv = 0.0f;
@@ -26,7 +26,7 @@ struct TransientShaper {
         fastC = msToCoeff(attackMs, fs);
         slowC = msToCoeff(releaseMs, fs);
         amountDb = amountDb_;
-        senseLin = dbToLin(senseDb_);
+        senseDb = std::max(0.1f, senseDb_);
     }
 
     void process(float* io, std::size_t frames) {
@@ -39,11 +39,13 @@ struct TransientShaper {
             fastEnv += fastC * (peak - fastEnv);
             slowEnv += slowC * (peak - slowEnv);
 
-            const float diff = fastEnv - slowEnv;
             float g = 1.0f;
-            if (diff > 0.0f) {
-                const float strength = std::min(1.0f, diff / senseLin);
-                g = dbToLin(amountDb * strength);
+            if (fastEnv > 1e-5f) {
+                const float deltaDb = linToDb(fastEnv) - linToDb(slowEnv);
+                if (deltaDb > 0.0f) {
+                    const float strength = std::min(1.0f, deltaDb / senseDb);
+                    g = dbToLin(amountDb * strength);
+                }
             }
             io[2 * i] = l * g;
             io[2 * i + 1] = r * g;

@@ -59,6 +59,7 @@ private:
     void renderThread();
 
     std::atomic<bool> running_{false};
+    HANDLE stopEvent_ = nullptr;
     std::thread captureThread_;
     std::thread renderThread_;
 

@@ -4,9 +4,11 @@
 #include <dwmapi.h>
 #include <gdiplus.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #include "../resource.h"
 
@@ -211,8 +213,7 @@ void DrawKnob(Graphics& g, int cx, int cy, int r, float v) {
     FillCircle(g, (float)cx, (float)cy, 3.0f, kWhite);
 }
 
-void DrawToggle(Graphics& g, const RECT& r, bool on, const wchar_t* label) {
-    Font labelFont(L"Segoe UI", 10);
+void DrawToggle(Graphics& g, const RECT& r, bool on, const wchar_t* label, Font& labelFont) {
     DrawCenteredText(g, label, labelFont, on ? kText : kTextDim,
                      RECT{ r.left, r.top, r.right, r.top + 18 });
 
@@ -241,11 +242,9 @@ void DrawPower(Graphics& g, int cx, int cy, int r, bool on) {
                             (REAL)(r * 0.9f), (REAL)(r * 0.9f)), -60.0f, 300.0f);
 }
 
-void DrawMeter(Graphics& g, const RECT& r, float db) {
+void DrawMeter(Graphics& g, const RECT& r, float db, Font& tickFont) {
     FillRoundRect(g, r, 5.0f, kPanel);
 
-    Font labelFont(L"Segoe UI", 10);
-    Font tickFont(L"Segoe UI", 8);
     SolidBrush tickBrush(kTextDim);
     StringFormat fmt;
     fmt.SetAlignment(StringAlignmentCenter);
@@ -289,6 +288,32 @@ static void DrawPeakLine(Graphics& g, const RECT& r, int peakX) {
     g.DrawLine(&p, peakX, r.top, peakX, r.bottom);
 }
 
+struct GuiController::CachedFonts {
+    Font title{ L"Segoe UI", 18, FontStyleBold };
+    Font preset{ L"Segoe UI", 11, FontStyleBold };
+    Font body{ L"Segoe UI", 10 };
+    Font bodyBold{ L"Segoe UI", 10, FontStyleBold };
+    Font tick{ L"Segoe UI", 8 };
+};
+
+GuiController::GuiController() = default;
+GuiController::~GuiController() = default;
+
+namespace {
+
+std::wstring GetSettingsPath(bool ensureDir) {
+    wchar_t appData[MAX_PATH] = {};
+    const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return {};
+    std::wstring dir = std::wstring(appData) + L"\\SoundStep";
+    if (ensureDir) {
+        CreateDirectoryW(dir.c_str(), nullptr);
+    }
+    return dir + L"\\settings.ini";
+}
+
+} // namespace
+
 bool GuiController::Init(HINSTANCE instance, AppContext* ctx) {
     inst_ = instance;
     ctx_ = ctx;
@@ -296,6 +321,9 @@ bool GuiController::Init(HINSTANCE instance, AppContext* ctx) {
 
     GdiplusStartupInput gsi;
     if (GdiplusStartup(&gdiplusToken_, &gsi, nullptr) != Ok) return false;
+    fonts_ = std::make_unique<CachedFonts>();
+
+    LoadSettings();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -334,17 +362,89 @@ void GuiController::Run() {
 }
 
 void GuiController::Shutdown() {
+    SaveSettings();
     RemoveTrayIcon();
+    fonts_.reset();
     if (gdiplusToken_) {
         GdiplusShutdown(gdiplusToken_);
         gdiplusToken_ = 0;
     }
 }
 
+void GuiController::LoadSettings() {
+    const std::wstring path = GetSettingsPath(false);
+    if (path.empty()) return;
+
+    const int p = GetPrivateProfileIntW(L"SoundStep", L"preset", 1, path.c_str());
+    if (p >= 0 && p < 3) {
+        preset_ = kPresets[p];
+        config_ = presets::make(preset_);
+    }
+
+    for (int i = 0; i < kKnobCount; ++i) {
+        wchar_t key[16];
+        _snwprintf_s(key, _countof(key), _TRUNCATE, L"knob_%d", kKnobs[i].id);
+        const int defPos = KnobPosFromConfig(config_, kKnobs[i].id);
+        const int pos = std::clamp(
+            static_cast<int>(GetPrivateProfileIntW(L"SoundStep", key, defPos, path.c_str())),
+            0, kKnobs[i].max);
+        ApplyKnobPos(config_, kKnobs[i].id, pos);
+    }
+
+    if (ctx_ && ctx_->pipeline) {
+        const bool bypassed = GetPrivateProfileIntW(L"SoundStep", L"bypass", 0, path.c_str()) != 0;
+        ctx_->pipeline->SetBypass(bypassed);
+
+        const wchar_t* featureKeys[5] = { L"eq", L"upComp", L"transient", L"selfSuppress", L"limiter" };
+        for (int i = 0; i < 5; ++i) {
+            const bool en = GetPrivateProfileIntW(L"Features", featureKeys[i], 1, path.c_str()) != 0;
+            ctx_->pipeline->SetFeatureEnabled(kFeatures[i], en);
+        }
+        PublishConfig();
+    }
+}
+
+void GuiController::SaveSettings() {
+    const std::wstring path = GetSettingsPath(true);
+    if (path.empty()) return;
+
+    wchar_t buf[32];
+    const int pIdx = static_cast<int>(preset_);
+    _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%d", pIdx);
+    WritePrivateProfileStringW(L"SoundStep", L"preset", buf, path.c_str());
+
+    for (int i = 0; i < kKnobCount; ++i) {
+        wchar_t key[16];
+        _snwprintf_s(key, _countof(key), _TRUNCATE, L"knob_%d", kKnobs[i].id);
+        _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%d", KnobPosFromConfig(config_, kKnobs[i].id));
+        WritePrivateProfileStringW(L"SoundStep", key, buf, path.c_str());
+    }
+
+    if (ctx_ && ctx_->pipeline) {
+        WritePrivateProfileStringW(L"SoundStep", L"bypass",
+                                   ctx_->pipeline->bypass() ? L"1" : L"0", path.c_str());
+
+        const wchar_t* featureKeys[5] = { L"eq", L"upComp", L"transient", L"selfSuppress", L"limiter" };
+        for (int i = 0; i < 5; ++i) {
+            WritePrivateProfileStringW(L"Features", featureKeys[i],
+                                       ctx_->pipeline->featureEnabled(kFeatures[i]) ? L"1" : L"0",
+                                       path.c_str());
+        }
+    }
+}
+
+void GuiController::UpdateTrayTooltip() {
+    if (!trayAdded_ || !ctx_ || !ctx_->pipeline) return;
+    wcscpy_s(nid_.szTip, ctx_->pipeline->bypass() ? L"SoundStep - Bypassed" : L"SoundStep - Active");
+    nid_.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
 void GuiController::ApplyPreset(presets::Preset p) {
     preset_ = p;
     config_ = presets::make(p);
     PublishConfig();
+    SaveSettings();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -354,6 +454,8 @@ void GuiController::PublishConfig() {
 
 void GuiController::ToggleBypass() {
     ctx_->pipeline->SetBypass(!ctx_->pipeline->bypass());
+    UpdateTrayTooltip();
+    SaveSettings();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -378,6 +480,7 @@ void GuiController::OnMouseDown(int x, int y) {
         if (PtInRect(&kToggleRects[i], POINT{ x, y })) {
             audio::Feature f = kFeatures[i];
             ctx_->pipeline->SetFeatureEnabled(f, !ctx_->pipeline->featureEnabled(f));
+            SaveSettings();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
@@ -414,6 +517,7 @@ void GuiController::OnMouseUp() {
     if (dragKnob_ >= 0) {
         ReleaseCapture();
         dragKnob_ = -1;
+        SaveSettings();
     }
 }
 
@@ -425,48 +529,45 @@ void GuiController::Draw(Gdiplus::Graphics& g, int w, int) {
     const auto* pipe = ctx_->pipeline;
 
     // Header.
-    Font titleFont(L"Segoe UI", 18, FontStyleBold);
-    Font subFont(L"Segoe UI", 10);
     SolidBrush titleBrush(kText);
     SolidBrush subBrush(kTextDim);
-    g.DrawString(L"SoundStep", -1, &titleFont, PointF(54, 12), &titleBrush);
-    g.DrawString(L"PUBG audio processor", -1, &subFont, PointF(56, 40), &subBrush);
+    g.DrawString(L"SoundStep", -1, &fonts_->title, PointF(54, 12), &titleBrush);
+    g.DrawString(L"PUBG audio processor", -1, &fonts_->body, PointF(56, 40), &subBrush);
 
     DrawPower(g, kPowerCx, kPowerCy, kPowerR, !pipe->bypass());
 
     // Status (right side of header).
     wchar_t status[128];
     const DWORD pid = ctx_->activePid.load(std::memory_order_relaxed);
-    if (pid != 0) {
+    if (pipe->bypass()) {
+        wcscpy_s(status, L"Bypassed (passthrough)");
+    } else if (pid != 0) {
         _snwprintf_s(status, _countof(status), _TRUNCATE, L"Processing PID %lu",
                      static_cast<unsigned long>(pid));
     } else {
         _snwprintf_s(status, _countof(status), _TRUNCATE, L"Waiting for TslGame.exe...");
     }
-    Font statusFont(L"Segoe UI", 10);
-    SolidBrush statusBrush(pid ? kGreen : kTextDim);
+    SolidBrush statusBrush(pipe->bypass() ? kYellow : (pid ? kGreen : kTextDim));
     StringFormat rightFmt;
     rightFmt.SetAlignment(StringAlignmentFar);
     RectF statusRf((REAL)120, 16.0f, (REAL)(w - 132), 24.0f);
-    g.DrawString(status, -1, &statusFont, statusRf, &rightFmt, &statusBrush);
+    g.DrawString(status, -1, &fonts_->body, statusRf, &rightFmt, &statusBrush);
 
     // Presets.
-    Font presetFont(L"Segoe UI", 11, FontStyleBold);
     for (int i = 0; i < 3; ++i) {
         const bool active = (kPresets[i] == preset_);
         FillRoundRect(g, kPresetRects[i], 8.0f, active ? kAccent : kPanel);
-        DrawCenteredText(g, kPresetLabels[i], presetFont,
+        DrawCenteredText(g, kPresetLabels[i], fonts_->preset,
                          active ? Color(255, 10, 20, 24) : kText, kPresetRects[i]);
     }
 
     // Feature toggles.
     for (int i = 0; i < 5; ++i) {
-        DrawToggle(g, kToggleRects[i], pipe->featureEnabled(kFeatures[i]), kFeatureLabels[i]);
+        DrawToggle(g, kToggleRects[i], pipe->featureEnabled(kFeatures[i]),
+                   kFeatureLabels[i], fonts_->body);
     }
 
     // Knobs.
-    Font knobLabel(L"Segoe UI", 10);
-    Font knobValue(L"Segoe UI", 10, FontStyleBold);
     for (int i = 0; i < kKnobCount; ++i) {
         const int id = kKnobs[i].id;
         const int max = kKnobs[i].max;
@@ -480,21 +581,20 @@ void GuiController::Draw(Gdiplus::Graphics& g, int w, int) {
         FormatKnobValue(id, pos, val, _countof(val));
         RECT lr{ cx - 60, cy + kKnobR + 6, cx + 60, cy + kKnobR + 24 };
         RECT vr{ cx - 60, cy + kKnobR + 24, cx + 60, cy + kKnobR + 42 };
-        DrawCenteredText(g, kKnobs[i].label, knobLabel, kTextDim, lr);
-        DrawCenteredText(g, val, knobValue, kText, vr);
+        DrawCenteredText(g, kKnobs[i].label, fonts_->body, kTextDim, lr);
+        DrawCenteredText(g, val, fonts_->bodyBold, kText, vr);
     }
 
     // Meter.
-    DrawMeter(g, kMeterRect, meterDb_);
+    DrawMeter(g, kMeterRect, meterDb_, fonts_->tick);
     {
         const int meterW = kMeterRect.right - kMeterRect.left;
         const float cur = std::min(0.0f, std::max(-60.0f, meterDb_));
         const int peakX = kMeterRect.left + (int)(meterW * (cur + 60.0f) / 60.0f);
         DrawPeakLine(g, kMeterRect, peakX);
     }
-    Font meterLabel(L"Segoe UI", 10);
     SolidBrush meterBrush(kTextDim);
-    g.DrawString(L"OUTPUT", -1, &meterLabel, PointF(16, 356), &meterBrush);
+    g.DrawString(L"OUTPUT", -1, &fonts_->body, PointF(16, 356), &meterBrush);
 }
 
 void GuiController::OnPaint() {
@@ -526,7 +626,9 @@ void GuiController::AddTrayIcon() {
     nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid_.uCallbackMessage = kTrayMsg;
     nid_.hIcon = LoadIconW(inst_, MAKEINTRESOURCEW(IDI_MAIN));
-    wcscpy_s(nid_.szTip, L"SoundStep");
+    wcscpy_s(nid_.szTip, (ctx_ && ctx_->pipeline && ctx_->pipeline->bypass())
+                             ? L"SoundStep - Bypassed"
+                             : L"SoundStep - Active");
     trayAdded_ = Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
 }
 

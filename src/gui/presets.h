@@ -29,6 +29,7 @@ inline Config make(Preset p) {
             c.eqBands[1] = { 1200.0f, +3.0f, 1.2f };
             c.eqBands[2] = { 3000.0f, +3.0f, 1.4f };
             c.upCompMaxGainDb = 8.0f;
+            c.gunshotReduceAmountDb = 9.0f;   // tame loud bursts before limiter
             c.limiterCeilingDb = -4.0f;
             c.limiterLookaheadMs = 2.0f;
             c.limiterReleaseMs = 80.0f;

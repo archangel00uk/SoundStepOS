@@ -54,7 +54,16 @@ bool AudioPipeline::Start(DWORD pid) {
     dsp_.setControl(&control_);
     dsp_.configure(cfg, static_cast<float>(sampleRate));
 
-    running_ = true;
+    capToDsp_.clear();
+    outputPeakDb_.store(-100.0f, std::memory_order_relaxed);
+
+    if (!stopEvent_) {
+        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ResetEvent(stopEvent_);
+    }
+
+    running_.store(true, std::memory_order_release);
     renderThread_ = std::thread(&AudioPipeline::renderThread, this);
     captureThread_ = std::thread(&AudioPipeline::captureThread, this);
     return true;
@@ -62,12 +71,22 @@ bool AudioPipeline::Start(DWORD pid) {
 
 void AudioPipeline::Stop() {
     std::lock_guard<std::mutex> lk(lifecycleMutex_);
-    running_.store(false);
+    running_.store(false, std::memory_order_release);
+    if (stopEvent_) SetEvent(stopEvent_);
+
+    // Join worker threads BEFORE tearing down COM clients and event handles.
+    if (captureThread_.joinable()) captureThread_.join();
+    if (renderThread_.joinable()) renderThread_.join();
+
     capture_.Stop();
     renderer_.Stop();
 
-    if (captureThread_.joinable()) captureThread_.join();
-    if (renderThread_.joinable()) renderThread_.join();
+    if (stopEvent_) {
+        CloseHandle(stopEvent_);
+        stopEvent_ = nullptr;
+    }
+    capToDsp_.clear();
+    outputPeakDb_.store(-100.0f, std::memory_order_relaxed);
 }
 
 void AudioPipeline::SetBypass(bool bypass) {
@@ -116,19 +135,26 @@ void AudioPipeline::captureThread() {
     const UINT32 readFrames = capture_.bufferFrames() > 0 ? capture_.bufferFrames() : kBlockFrames;
     std::vector<float> buf(readFrames * kChannels);
 
-    while (running_) {
-        if (!capture_.WaitForData(500)) continue;
+    uint64_t droppedFrames = 0;
+    auto lastDropLog = std::chrono::steady_clock::now();
+
+    while (running_.load(std::memory_order_acquire)) {
+        if (!capture_.WaitForData(500, stopEvent_)) continue;
+        if (!running_.load(std::memory_order_acquire)) break;
+
         const UINT32 n = capture_.ReadAvailable(buf.data(), readFrames);
         if (n > 0) {
-            // Bounded retry; drop (log) rather than stall the capture and let
-            // the WASAPI buffer overflow.
-            int tries = 0;
-            while (running_ && !capToDsp_.push(buf.data(), n * kChannels)) {
-                if (++tries > 1000) {
-                    std::fprintf(stderr, "[capture] ring overflow, dropped %u frames\n", n);
-                    break;
+            if (!capToDsp_.push(buf.data(), n * kChannels)) {
+                // Never stall the Pro Audio capture thread; drop immediately and
+                // rate-limit diagnostics.
+                droppedFrames += n;
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastDropLog >= std::chrono::seconds(1)) {
+                    std::fprintf(stderr, "[capture] ring overflow, dropped %llu frames\n",
+                                 static_cast<unsigned long long>(droppedFrames));
+                    droppedFrames = 0;
+                    lastDropLog = now;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
     }
@@ -144,21 +170,21 @@ void AudioPipeline::renderThread() {
     const UINT32 periodFrames = renderer_.bufferFrames();
     std::vector<float> buf(periodFrames * kChannels);
 
-    while (running_) {
-        if (!renderer_.WaitForBuffer(500)) continue;
+    while (running_.load(std::memory_order_acquire)) {
+        if (!renderer_.WaitForBuffer(500, stopEvent_)) continue;
+        if (!running_.load(std::memory_order_acquire)) break;
 
         // Fill the device buffer back up to capacity each period.
         const UINT32 padding = renderer_.GetPadding();
         const UINT32 want = (padding < periodFrames) ? (periodFrames - padding) : 0;
         if (want == 0) continue;
 
-        // Pull processed audio if a full block is available, else render silence
-        // (keeps the device buffer from underflowing; partial data stays queued).
-        const std::size_t availFrames = capToDsp_.size() / kChannels;
-        if (availFrames >= want) {
-            capToDsp_.pop(buf.data(), want * kChannels);
-        } else {
-            std::memset(buf.data(), 0, want * kChannels * sizeof(float));
+        // Drain whatever stereo samples are ready and zero-pad only the tail
+        // on underrun (avoids dropping a whole block to silence on slight jitter).
+        const std::size_t wantSamples = static_cast<std::size_t>(want) * kChannels;
+        const std::size_t got = capToDsp_.popAvailable(buf.data(), wantSamples);
+        if (got < wantSamples) {
+            std::memset(buf.data() + got, 0, (wantSamples - got) * sizeof(float));
         }
 
         dsp_.process(buf.data(), want);
