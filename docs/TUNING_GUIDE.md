@@ -42,8 +42,8 @@ value, rebuild, relaunch. No game memory is ever touched.
    **known distances** (10 m / 30 m / 50 m).
 2. This gives you calibrated distance-vs-loudness data for the compressor.
 
-> Record at **48 kHz stereo float/PCM**. The capture pipeline requires
-> 48 kHz stereo.
+> Record at the default device's mix rate — typically **48 kHz stereo
+> float/PCM**. Capture and DSP run at that rate, and the loopback is stereo.
 
 ---
 

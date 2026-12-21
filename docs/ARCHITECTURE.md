@@ -185,12 +185,17 @@ atomics and, for parameter changes, publishes a new `Config`:
 
 - **Bypass / per-feature toggles** are `std::atomic<bool>` flags read by the DSP
   stage once per block — zero locking on the real-time path.
-- **Tuning sliders / preset changes** mutate a `Config`, then copy it into a
-  mutex-guarded slot and set an atomic "dirty" flag; the DSP stage swaps it in at
-  the start of the next block via `PubgPipeline::publish`/`configure`.
+- **Tuning sliders / preset changes** mutate a `Config` and publish it through a
+  wait-free seqlock (`PubgPipeline::publish`); the DSP stage picks it up at the
+  start of the next block and applies it in place via
+  `updateCoefficients` — filter coefficients are updated without resetting
+  delay state, dynamics are re-configured, and no lock or allocation happens
+  on the audio thread.
 
 Toggle/parameter state persists across game engage/disengage cycles because it
-lives in `AudioPipeline`, not in the DSP objects.
+lives in `AudioPipeline`, not in the DSP objects; the UI also saves preset,
+knobs, toggles and bypass to `%APPDATA%\SoundStep\settings.ini` and restores
+them on launch.
 
 ## 7. File layout
 

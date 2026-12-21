@@ -17,8 +17,8 @@ It operates entirely at the OS audio-engine level.
 
 - **Process-isolated capture** (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`)
   of `TslGame.exe` at 48 kHz float32 stereo.
-- **Auto-engage / auto-release:** starts when the game launches, restores normal
-  routing when it closes.
+- **Auto-engage / auto-release:** starts capturing and processing when the game
+  launches, and stops when it closes.
 - **PUBG-tuned DSP chain:**
   - 4th-order high-pass (default 100 Hz) to strip red-zone/vehicle rumble.
   - 3-band minimum-phase footstep EQ (thud / stomp / scuff).
@@ -29,7 +29,8 @@ It operates entirely at the OS audio-engine level.
   - Lookahead brickwall limiter to cap gunshots/flashbangs/vehicles.
 - **Phase-coherent processing** — linked stereo gain and identical L/R filters
   preserve HRTF/azimuth/elevation cues.
-- **Low latency & low CPU** — lock-free SPSC ring buffers, MMCSS *Pro Audio*
+- **Low latency & low CPU** — lock-free SPSC ring buffers, wait-free config
+  updates (no locks or allocations on the audio thread), MMCSS *Pro Audio*
   threads, `IAudioClient3` low-latency render path, <1% CPU.
 - **Dark custom UI** — rotary knobs, toggle switches, presets, and a live output
   level meter:
@@ -38,7 +39,10 @@ It operates entirely at the OS audio-engine level.
     self-footstep suppressor, limiter);
   - 9 tuning knobs (high-pass, 3-band EQ, distant lift, transient punch,
     self-step depth, gun reduce, ceiling);
-  - presets (**Footstep** / **Balanced** / **Gunshot-safe**).
+  - presets (**Footstep** / **Balanced** / **Gunshot-safe**);
+  - **persistent settings** — preset, knob positions, feature toggles and the
+    master bypass are saved to `%APPDATA%\SoundStep\settings.ini` as you change
+    them and restored on the next launch (delete the file to reset to defaults).
 
 ## No ban risk
 
@@ -88,9 +92,13 @@ The executable is written to `build\Release\SoundStep.exe`.
 4. Closing the window hides it to the tray; use the tray **Exit** to quit
    (or close the console).
 
-> **Tip:** for the lowest render latency, ensure the game is not running and no
-> other app is holding the default device in exclusive mode when the tool
-> engages. If you hear no output, confirm your default device is 48 kHz stereo.
+> **Tip:** SoundStep renders to the Windows **default playback device** and does
+> not mute the game — you hear the game's own audio plus the processed layer. If
+> you hear no effect, check that the default playback device is the one you
+> listen through, and that any virtual mixer in the path (e.g. Elgato Wave Link)
+> routes SoundStep's stream to an audible channel. For the lowest render
+> latency, make sure the game is not running and no other app holds the device
+> in exclusive mode when the tool engages.
 
 ## Tuning
 
@@ -113,8 +121,10 @@ ring-buffer design, WASAPI details, and the DSP pipeline description.
 - **Self-footstep suppression** is a time-domain Mid/Side duck; a dead-ahead or
   dead-behind enemy is also center-panned and may be partially ducked (see the
   tuning guide for a proposed spectral-gating extension).
-- The preset/knob UI is live; fine-grained DSP values are still edited in
-  `src/config.h` and `src/gui/presets.h` and rebuilt.
+- **Additive by design:** the game is never muted — its own audio keeps playing
+  and the processed layer is mixed on top of it, so both are heard.
+- The preset/knob UI is live and persists across runs; fine-grained DSP defaults
+  are still edited in `src/config.h` and `src/gui/presets.h` and rebuilt.
 
 ## Disclaimer
 
